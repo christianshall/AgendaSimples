@@ -179,6 +179,17 @@ def _salvar_upload_foto_perfil(arquivo):
     return nome
 
 
+def _normalizar_lista_profissionais(rows):
+    """Garante tuplas (id, nome) compatíveis com Turso/SQLite/SQL Server."""
+    resultado = []
+    for r in rows or []:
+        uid = _valor_linha(r, 0, "id")
+        nome = _valor_linha(r, 1, "nome")
+        if uid is not None:
+            resultado.append((int(uid), str(nome or "Profissional").strip()))
+    return resultado
+
+
 ROLES_EQUIPE = frozenset({"admin", "barbeiro", "profissional"})
 MSG_ERRO_VINCULO = "Erro de vinculação: contate o administrador"
 
@@ -490,7 +501,7 @@ def _listar_profissionais(cursor, barbearia_id):
         """,
         (barbearia_id,),
     )
-    return cursor.fetchall()
+    return _normalizar_lista_profissionais(cursor.fetchall())
 
 
 def _listar_servicos(cursor, barbearia_id):
@@ -1676,7 +1687,9 @@ def admin_agenda():
                         "valor_produto": v_prod,
                     })
 
-            barbeiros = fin.listar_profissionais(barbearia_id, conn=conn)
+            barbeiros = _normalizar_lista_profissionais(
+                fin.listar_profissionais(barbearia_id, conn=conn)
+            )
             servicos_detalhados = _listar_servicos_detalhados(cursor, barbearia_id)
             produtos_detalhados = _listar_produtos_detalhados(cursor, barbearia_id)
             barbearia = auth.buscar_barbearia_por_id(barbearia_id, conn=conn)
@@ -2424,7 +2437,9 @@ def marcar_barbearia(identificador):
     barbearia_id = barbearia["id"]
     slug_exib = barbearia["slug"] or str(barbearia["id"])
     configs = _carregar_configs_home(cursor, barbearia_id)
-    barbeiros = fin.listar_profissionais(barbearia_id, conn=conn)
+    barbeiros = _normalizar_lista_profissionais(
+        fin.listar_profissionais(barbearia_id, conn=conn)
+    )
     horarios = agenda_service.listar_horarios(barbearia_id, conn=conn)
     servicos = _listar_servicos(cursor, barbearia_id)
     servicos_detalhados = _listar_servicos_detalhados(cursor, barbearia_id)
@@ -2984,7 +2999,9 @@ def admin_financeiro():
 
         with db_adapter.connection_scope() as conn:
             db_adapter.ensure_financeiro_schema(conn)
-            profissionais = fin.listar_profissionais(barbearia_id, conn=conn)
+            profissionais = _normalizar_lista_profissionais(
+                fin.listar_profissionais(barbearia_id, conn=conn)
+            )
 
             if filtro_profissional_id and not fin.profissional_pertence_barbearia(
                 filtro_profissional_id, barbearia_id, conn=conn
