@@ -104,7 +104,7 @@ def _python_to_turso_arg(value):
         if isinstance(value, int):
             return {"type": "integer", "value": str(value)}
         if isinstance(value, float):
-            return {"type": "float", "value": str(value)}
+            return {"type": "float", "value": float(value)}
         return {"type": "text", "value": str(value)}
     except Exception as exc:
         raise sqlite3.OperationalError(
