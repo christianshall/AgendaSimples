@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 # Conexão: produção = Turso; local = SQL Server (pyodbc) ou SQLite
 import db_adapter
 import auth_service as auth
-import agenda_service as agenda
+import agenda_service
 import catalogo_service as catalogo
 from database import (
     DbError,
@@ -1426,6 +1426,10 @@ def login():
 
                 try:
                     usuario["barbearia_id"] = bid_db
+                    if not usuario.get("role"):
+                        cursor.execute("SELECT role FROM usuarios WHERE id = ?", (user_id,))
+                        r_role = cursor.fetchone()
+                        usuario["role"] = _valor_linha(r_role, 0, "role") or "profissional"
                     _iniciar_sessao_usuario(cursor, usuario, email)
                     session["barbearia_id"] = int(bid_db)
                     session["usuario_id"] = user_id
@@ -1630,8 +1634,8 @@ def admin_agenda():
             filtrar_meus = _eh_profissional_equipe()
 
             foto_capa = obter_foto_capa(cursor)
-            horarios_negocio = agenda.listar_horarios(barbearia_id, conn=conn)
-            registros = agenda.listar_registros_agenda(
+            horarios_negocio = agenda_service.listar_horarios(barbearia_id, conn=conn)
+            registros = agenda_service.listar_registros_agenda(
                 barbearia_id, user_id, filtrar_meus, conn=conn
             )
 
@@ -1905,7 +1909,7 @@ def admin_agenda_concluir():
         with db_adapter.connection_scope() as conn:
             db_adapter.ensure_app_schema(conn)
             cursor = db_adapter.cursor(conn)
-            agendamento = agenda.buscar_agendamento_slot(
+            agendamento = agenda_service.buscar_agendamento_slot(
                 data, hora, int(barbeiro_id), barbearia_id, conn=conn
             )
             if not agendamento:
@@ -1915,10 +1919,10 @@ def admin_agenda_concluir():
                 flash("Este agendamento já foi concluído.", "warning")
                 return redirect(url_for("admin_agenda"))
 
-            agenda.marcar_agendamento_concluido(
+            agenda_service.marcar_agendamento_concluido(
                 data, hora, int(barbeiro_id), barbearia_id, conn=conn
             )
-            agenda.atualizar_valor_agendamento(
+            agenda_service.atualizar_valor_agendamento(
                 data,
                 hora,
                 int(barbeiro_id),
@@ -1929,7 +1933,7 @@ def admin_agenda_concluir():
                 produto_nome=produto_nome_fin if modo_split else None,
                 conn=conn,
             )
-            agendamento_id = agenda.id_agendamento_slot(
+            agendamento_id = agenda_service.id_agendamento_slot(
                 data, hora, int(barbeiro_id), barbearia_id, conn=conn
             )
             try:
@@ -2146,7 +2150,7 @@ def agendar():
                 flash(_("Estabelecimento inválido."), "error")
                 return _voltar_apos_erro_agendar()
 
-            if not agenda.profissional_pertence_barbearia(
+            if not agenda_service.profissional_pertence_barbearia(
                 barbeiro_id, barbearia_id, conn=conn
             ):
                 flash(_("Profissional inválido para este estabelecimento."), "error")
@@ -2154,7 +2158,7 @@ def agendar():
                     return redirect(url_for("admin_agenda"))
                 return _redirect_home_barbearia(cursor, barbearia_id, slug_volta)
 
-            if agenda.horario_ocupado(
+            if agenda_service.horario_ocupado(
                 data, hora, barbeiro_id, barbearia_id, conn=conn
             ):
                 flash(
@@ -2179,7 +2183,7 @@ def agendar():
             produto_nome = (request.form.get("produto_nome") or "").strip()
             valor_clientes = valor_servico + valor_produto
 
-            novo_id = agenda.inserir_agendamento(
+            novo_id = agenda_service.inserir_agendamento(
                 nome,
                 data,
                 hora,
@@ -2277,7 +2281,7 @@ def sucesso_agendamento(agendamento_id):
         return redirect(url_for("home"))
 
     try:
-        ag = agenda.buscar_agendamento_por_id(agendamento_id)
+        ag = agenda_service.buscar_agendamento_por_id(agendamento_id)
     except DbError:
         ag = None
 
@@ -2334,7 +2338,7 @@ def editar(data, hora):
         flash(_("Você só pode editar seus próprios agendamentos."), "error")
         return redirect(url_for("acesso_negado"))
     if request.method == "POST":
-        agenda.atualizar_cliente_slot(
+        agenda_service.atualizar_cliente_slot(
             request.form["nome"],
             request.form["servico"],
             request.form.get("whatsapp", ""),
@@ -2344,7 +2348,7 @@ def editar(data, hora):
             barbearia_id,
         )
         return redirect(url_for("admin_agenda"))
-    cliente_row = agenda.buscar_cliente_slot(
+    cliente_row = agenda_service.buscar_cliente_slot(
         data, hora, int(barbeiro_id), barbearia_id
     )
     cliente = (
@@ -2364,7 +2368,7 @@ def excluir(data, hora):
     if _eh_profissional_equipe() and str(barbeiro_id) != str(session.get("user_id")):
         flash(_("Você só pode excluir seus próprios agendamentos."), "error")
         return redirect(url_for("acesso_negado"))
-    agenda.excluir_cliente_slot(data, hora, int(barbeiro_id), barbearia_id)
+    agenda_service.excluir_cliente_slot(data, hora, int(barbeiro_id), barbearia_id)
     return redirect(url_for("admin_agenda"))
 
 @app.route("/whatsapp/<string:data>/<string:hora>")
@@ -2376,7 +2380,7 @@ def enviar_whatsapp(data, hora):
     barbeiro_id = request.args.get("barbeiro_id")
     if _eh_profissional_equipe() and str(barbeiro_id) != str(session.get("user_id")):
         return redirect(url_for("acesso_negado"))
-    cliente = agenda.buscar_whatsapp_cliente_slot(
+    cliente = agenda_service.buscar_whatsapp_cliente_slot(
         data, hora, int(barbeiro_id), barbearia_id
     )
     if not cliente or not cliente[1]:
@@ -2421,7 +2425,7 @@ def marcar_barbearia(identificador):
     slug_exib = barbearia["slug"] or str(barbearia["id"])
     configs = _carregar_configs_home(cursor, barbearia_id)
     barbeiros = fin.listar_profissionais(barbearia_id, conn=conn)
-    horarios = agenda.listar_horarios(barbearia_id, conn=conn)
+    horarios = agenda_service.listar_horarios(barbearia_id, conn=conn)
     servicos = _listar_servicos(cursor, barbearia_id)
     servicos_detalhados = _listar_servicos_detalhados(cursor, barbearia_id)
     safe_close(conn)
@@ -2459,7 +2463,7 @@ def exportar_excel():
     if not barbearia_id:
         return redirect(url_for("login"))
 
-    dados = agenda.listar_agendamentos_export(barbearia_id)
+    dados = agenda_service.listar_agendamentos_export(barbearia_id)
 
     from openpyxl import Workbook
 
@@ -2484,7 +2488,7 @@ def pdf_diario(data):
     if bloqueio:
         return bloqueio
     barbearia_id = _barbearia_id_sessao()
-    clientes = agenda.listar_agendamentos_dia_pdf(data, barbearia_id)
+    clientes = agenda_service.listar_agendamentos_dia_pdf(data, barbearia_id)
 
     output = io.BytesIO()
     c = canvas.Canvas(output, pagesize=A4)
