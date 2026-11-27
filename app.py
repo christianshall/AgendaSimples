@@ -183,8 +183,25 @@ def _normalizar_lista_profissionais(rows):
     """Garante tuplas (id, nome) compatíveis com Turso/SQLite/SQL Server."""
     resultado = []
     for r in rows or []:
-        uid = _valor_linha(r, 0, "id")
-        nome = _valor_linha(r, 1, "nome")
+        if isinstance(r, (tuple, list)):
+            uid = r[0] if len(r) > 0 else None
+            nome = r[1] if len(r) > 1 else None
+        elif isinstance(r, dict):
+            uid = r.get("id") or r.get("ID")
+            nome = r.get("nome") or r.get("NOME")
+        else:
+            uid = getattr(r, "id", None)
+            if uid is None:
+                try:
+                    uid = r[0]
+                except Exception:
+                    uid = None
+            nome = getattr(r, "nome", None)
+            if nome is None:
+                try:
+                    nome = r[1]
+                except Exception:
+                    nome = None
         if uid is not None:
             resultado.append((int(uid), str(nome or "Profissional").strip()))
     return resultado
@@ -496,8 +513,9 @@ def _listar_profissionais(cursor, barbearia_id):
     cursor.execute(
         """
         SELECT id, nome FROM usuarios
-        WHERE barbearia_id = ? AND role IN ('barbeiro', 'profissional')
-        ORDER BY nome
+        WHERE barbearia_id = ?
+          AND LOWER(TRIM(COALESCE(role, ''))) IN ('admin', 'barbeiro', 'profissional')
+        ORDER BY CASE WHEN LOWER(TRIM(role)) = 'admin' THEN 1 ELSE 0 END, nome
         """,
         (barbearia_id,),
     )
@@ -1687,9 +1705,7 @@ def admin_agenda():
                         "valor_produto": v_prod,
                     })
 
-            barbeiros = _normalizar_lista_profissionais(
-                fin.listar_profissionais(barbearia_id, conn=conn)
-            )
+            barbeiros = _listar_profissionais(cursor, barbearia_id)
             servicos_detalhados = _listar_servicos_detalhados(cursor, barbearia_id)
             produtos_detalhados = _listar_produtos_detalhados(cursor, barbearia_id)
             barbearia = auth.buscar_barbearia_por_id(barbearia_id, conn=conn)
@@ -2437,9 +2453,7 @@ def marcar_barbearia(identificador):
     barbearia_id = barbearia["id"]
     slug_exib = barbearia["slug"] or str(barbearia["id"])
     configs = _carregar_configs_home(cursor, barbearia_id)
-    barbeiros = _normalizar_lista_profissionais(
-        fin.listar_profissionais(barbearia_id, conn=conn)
-    )
+    barbeiros = _listar_profissionais(cursor, barbearia_id)
     horarios = agenda_service.listar_horarios(barbearia_id, conn=conn)
     servicos = _listar_servicos(cursor, barbearia_id)
     servicos_detalhados = _listar_servicos_detalhados(cursor, barbearia_id)
