@@ -179,8 +179,29 @@ def _salvar_upload_foto_perfil(arquivo):
     return nome
 
 
+class _ProfissionalItem(dict):
+    """Compatível com Jinja2 tanto via b.id / b.nome quanto via b[0] / b[1]."""
+
+    def __init__(self, uid, nome):
+        uid_int = int(uid)
+        nome_str = str(nome or "Profissional").strip()
+        super().__init__(id=uid_int, nome=nome_str)
+        self._tuple = (uid_int, nome_str)
+
+    def __getattr__(self, item):
+        try:
+            return self[item]
+        except KeyError as exc:
+            raise AttributeError(item) from exc
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._tuple[key]
+        return super().__getitem__(key)
+
+
 def _normalizar_lista_profissionais(rows):
-    """Garante tuplas (id, nome) compatíveis com Turso/SQLite/SQL Server."""
+    """Garante itens compatíveis com b[0]/b[1] e b.id/b.nome nos templates."""
     resultado = []
     for r in rows or []:
         if isinstance(r, (tuple, list)):
@@ -203,7 +224,7 @@ def _normalizar_lista_profissionais(rows):
                 except Exception:
                     nome = None
         if uid is not None:
-            resultado.append((int(uid), str(nome or "Profissional").strip()))
+            resultado.append(_ProfissionalItem(uid, nome))
     return resultado
 
 
