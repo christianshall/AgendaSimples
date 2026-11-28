@@ -92,6 +92,12 @@ def inject_i18n():
 
 
 # -------------------------- HEALTH CHECK LEVE (KEEP-ALIVE) --------------------------
+@app.route("/health", methods=["GET", "HEAD"])
+def health_check():
+    """Rota leve sem consulta ao banco para manter o servidor acordado (UptimeRobot/Render)."""
+    return "ok", 200
+
+
 @app.route("/ping", methods=["GET", "HEAD"])
 def ping():
     """Rota leve sem consulta ao banco para manter o servidor acordado (UptimeRobot/Cron)."""
