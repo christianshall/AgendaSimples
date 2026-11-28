@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 import db_adapter as db
-from database import PRODUTOS_PADRAO, SERVICOS_PADRAO, obter_id_inserido, safe_commit
+from database import PRODUTOS_PADRAO, SERVICOS_PADRAO, obter_id_inserido
 
 
 def _ifnull_preco(expr: str = "preco") -> str:
@@ -69,7 +69,8 @@ def _garantir_servicos_iniciais(barbearia_id: int, *, conn=None) -> None:
                     """,
                     (int(barbearia_id), nome, ordem, float(preco)),
                 )
-            safe_commit(c)
+            if hasattr(c, "commit"):
+                c.commit()
 
     if conn is not None:
         _run(conn)
@@ -96,7 +97,8 @@ def _garantir_produtos_iniciais(barbearia_id: int, *, conn=None) -> None:
                     """,
                     (int(barbearia_id), nome, ordem, float(preco)),
                 )
-            safe_commit(c)
+            if hasattr(c, "commit"):
+                c.commit()
 
     if conn is not None:
         _run(conn)
@@ -242,7 +244,6 @@ def salvar_servico(
     ativo = 1 if int(ativo) else 0
 
     def _run(c):
-        db.ensure_app_schema(c)
         cur = db.cursor(c)
         if item_id:
             cur.execute(
@@ -252,7 +253,8 @@ def salvar_servico(
                 """,
                 (nome, preco, ativo, int(item_id), int(barbearia_id)),
             )
-            safe_commit(c)
+            if hasattr(c, "commit"):
+                c.commit()
             return int(item_id)
         ordem = _proxima_ordem(cur, "servicos", barbearia_id)
         cur.execute(
@@ -262,7 +264,8 @@ def salvar_servico(
             """,
             (int(barbearia_id), nome, ativo, ordem, preco),
         )
-        safe_commit(c)
+        if hasattr(c, "commit"):
+            c.commit()
         lid = cur.lastrowid
         if lid not in (None, 0):
             return int(lid)
@@ -301,7 +304,6 @@ def salvar_produto(
     ativo = 1 if int(ativo) else 0
 
     def _run(c):
-        db.ensure_app_schema(c)
         cur = db.cursor(c)
         if item_id:
             cur.execute(
@@ -311,7 +313,8 @@ def salvar_produto(
                 """,
                 (nome, preco, ativo, int(item_id), int(barbearia_id)),
             )
-            safe_commit(c)
+            if hasattr(c, "commit"):
+                c.commit()
             return int(item_id)
         ordem = _proxima_ordem(cur, "produtos", barbearia_id)
         cur.execute(
@@ -321,7 +324,8 @@ def salvar_produto(
             """,
             (int(barbearia_id), nome, ativo, ordem, preco),
         )
-        safe_commit(c)
+        if hasattr(c, "commit"):
+            c.commit()
         lid = cur.lastrowid
         if lid not in (None, 0):
             return int(lid)
@@ -346,13 +350,13 @@ def salvar_produto(
 
 def excluir_servico(item_id: int, barbearia_id: int, *, conn=None) -> None:
     def _run(c):
-        db.ensure_app_schema(c)
         cur = db.cursor(c)
         cur.execute(
             "DELETE FROM servicos WHERE id = ? AND barbearia_id = ?",
             (int(item_id), int(barbearia_id)),
         )
-        safe_commit(c)
+        if hasattr(c, "commit"):
+            c.commit()
 
     if conn is not None:
         _run(conn)
@@ -363,13 +367,13 @@ def excluir_servico(item_id: int, barbearia_id: int, *, conn=None) -> None:
 
 def excluir_produto(item_id: int, barbearia_id: int, *, conn=None) -> None:
     def _run(c):
-        db.ensure_app_schema(c)
         cur = db.cursor(c)
         cur.execute(
             "DELETE FROM produtos WHERE id = ? AND barbearia_id = ?",
             (int(item_id), int(barbearia_id)),
         )
-        safe_commit(c)
+        if hasattr(c, "commit"):
+            c.commit()
 
     if conn is not None:
         _run(conn)
