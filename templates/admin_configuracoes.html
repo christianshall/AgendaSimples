@@ -52,7 +52,7 @@
                     <td class="text-end text-nowrap">
                         {% if s.id %}
                         <button type="button" class="btn btn-sm btn-outline-primary"
-                                onclick="editarServico({{ s.id }}, {{ s.nome|tojson }}, {{ s.preco }}, {{ s.ativo }})">
+                                onclick='editarServico({{ s.id }}, {{ s.nome|tojson }}, {{ s.preco }}, {{ s.ativo }})'>
                             <i class="fas fa-edit"></i>
                         </button>
                         <form method="post" action="{{ url_for('admin_catalogo_servico_excluir', item_id=s.id) }}" class="d-inline"
@@ -113,7 +113,7 @@
                     <td class="text-end text-nowrap">
                         {% if p.id %}
                         <button type="button" class="btn btn-sm btn-outline-primary"
-                                onclick="editarProduto({{ p.id }}, {{ p.nome|tojson }}, {{ p.preco }}, {{ p.ativo }})">
+                                onclick='editarProduto({{ p.id }}, {{ p.nome|tojson }}, {{ p.preco }}, {{ p.ativo }})'>
                             <i class="fas fa-edit"></i>
                         </button>
                         <form method="post" action="{{ url_for('admin_catalogo_produto_excluir', item_id=p.id) }}" class="d-inline"
@@ -345,25 +345,13 @@
     const MSG_EXCLUIR_FOTO = {{ _('Tem certeza que deseja excluir a foto?') | tojson }};
 
     async function excluirFicharioCallback() {
-        // TODO: integrar com a rota do backend para excluir o "fichário" (ex.: foto_capa).
         const endpoint = "/admin/configuracoes/excluir_fichario";
         console.warn("TODO excluirFichario:", endpoint);
-
-        // Exemplo (depois que você criar a rota no backend):
-        // const resp = await fetch(endpoint, { method: "POST", credentials: "same-origin" });
-        // if (!resp.ok) { alert("Falha ao excluir."); return; }
-        // window.location.reload();
     }
 
     async function excluirFotoCallback() {
-        // TODO: integrar com a rota do backend para excluir a "foto" (ex.: foto_fundo_direito_url).
         const endpoint = "/admin/configuracoes/excluir_foto";
         console.warn("TODO excluirFoto:", endpoint);
-
-        // Exemplo (depois que você criar a rota no backend):
-        // const resp = await fetch(endpoint, { method: "POST", credentials: "same-origin" });
-        // if (!resp.ok) { alert("Falha ao excluir."); return; }
-        // window.location.reload();
     }
 
     function confirmarExcluirFichario() {
