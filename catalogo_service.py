@@ -240,6 +240,7 @@ def salvar_servico(
     ativo = 1 if int(ativo) else 0
 
     def _run(c):
+        db.ensure_app_schema(c)
         cur = db.cursor(c)
         if item_id:
             cur.execute(
@@ -249,6 +250,7 @@ def salvar_servico(
                 """,
                 (nome, preco, ativo, int(item_id), int(barbearia_id)),
             )
+            safe_commit(c)
             return int(item_id)
         ordem = _proxima_ordem(cur, "servicos", barbearia_id)
         cur.execute(
@@ -258,6 +260,7 @@ def salvar_servico(
             """,
             (int(barbearia_id), nome, ativo, ordem, preco),
         )
+        safe_commit(c)
         lid = cur.lastrowid
         if lid not in (None, 0):
             return int(lid)
@@ -296,6 +299,7 @@ def salvar_produto(
     ativo = 1 if int(ativo) else 0
 
     def _run(c):
+        db.ensure_app_schema(c)
         cur = db.cursor(c)
         if item_id:
             cur.execute(
@@ -305,6 +309,7 @@ def salvar_produto(
                 """,
                 (nome, preco, ativo, int(item_id), int(barbearia_id)),
             )
+            safe_commit(c)
             return int(item_id)
         ordem = _proxima_ordem(cur, "produtos", barbearia_id)
         cur.execute(
@@ -314,6 +319,7 @@ def salvar_produto(
             """,
             (int(barbearia_id), nome, ativo, ordem, preco),
         )
+        safe_commit(c)
         lid = cur.lastrowid
         if lid not in (None, 0):
             return int(lid)
@@ -337,19 +343,37 @@ def salvar_produto(
 
 
 def excluir_servico(item_id: int, barbearia_id: int, *, conn=None) -> None:
-    db.execute_write(
-        "UPDATE servicos SET ativo = 0 WHERE id = ? AND barbearia_id = ?",
-        (int(item_id), int(barbearia_id)),
-        conn=conn,
-    )
+    def _run(c):
+        db.ensure_app_schema(c)
+        cur = db.cursor(c)
+        cur.execute(
+            "UPDATE servicos SET ativo = 0 WHERE id = ? AND barbearia_id = ?",
+            (int(item_id), int(barbearia_id)),
+        )
+        safe_commit(c)
+
+    if conn is not None:
+        _run(conn)
+    else:
+        with db.connection_scope() as c:
+            _run(c)
 
 
 def excluir_produto(item_id: int, barbearia_id: int, *, conn=None) -> None:
-    db.execute_write(
-        "UPDATE produtos SET ativo = 0 WHERE id = ? AND barbearia_id = ?",
-        (int(item_id), int(barbearia_id)),
-        conn=conn,
-    )
+    def _run(c):
+        db.ensure_app_schema(c)
+        cur = db.cursor(c)
+        cur.execute(
+            "UPDATE produtos SET ativo = 0 WHERE id = ? AND barbearia_id = ?",
+            (int(item_id), int(barbearia_id)),
+        )
+        safe_commit(c)
+
+    if conn is not None:
+        _run(conn)
+    else:
+        with db.connection_scope() as c:
+            _run(c)
 
 
 def seed_catalogo_padrao(cursor, barbearia_id: int) -> None:
