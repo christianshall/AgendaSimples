@@ -6,6 +6,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from urllib.parse import quote
 from datetime import datetime, timedelta
+import threading
 
 # Conexão: produção = Turso; local = SQL Server (pyodbc) ou SQLite
 import db_adapter
@@ -89,6 +90,14 @@ def inject_i18n():
             ctx["plano_resumo"] = {"mostrar_banner": False}
     return ctx
 
+
+# -------------------------- HEALTH CHECK LEVE (KEEP-ALIVE) --------------------------
+@app.route("/ping", methods=["GET", "HEAD"])
+def ping():
+    """Rota leve sem consulta ao banco para manter o servidor acordado (UptimeRobot/Cron)."""
+    return "pong", 200
+
+
 HORARIOS = [
     "08:00", "09:00", "10:00", "11:00",
     "12:00", "13:00", "14:00", "15:00",
@@ -140,10 +149,11 @@ PERFIL_UPLOAD_DIR = "static/uploads/perfil"
 _EXTENSOES_FOTO_PERFIL = frozenset({"jpg", "jpeg", "png", "webp", "gif"})
 
 
-def _open_db():
-    """Abre conexão com schema garantido e cursor que traduz SQL (Turso/SQL Server)."""
+def _open_db(garantir_schema=True):
+    """Abre conexão com cursor que traduz SQL (Turso/SQL Server)."""
     conn = db_adapter.get_connection()
-    db_adapter.ensure_app_schema(conn)
+    if garantir_schema:
+        db_adapter.ensure_app_schema(conn)
     return conn, db_adapter.cursor(conn)
 
 
@@ -820,23 +830,21 @@ def _eh_saas_owner():
 
 
 def _processar_lembrete_trial_login(barbearia_id):
-    """Tenta enviar lembrete de trial para o admin que acabou de entrar."""
+    """Dispara lembrete de trial em background para não travar a resposta do login."""
     if session.get("role") != "admin" or not barbearia_id:
         return
-    try:
-        from trial_reminder_service import processar_lembrete_barbearia
 
-        resultado = processar_lembrete_barbearia(int(barbearia_id))
-        if resultado == "enviado":
-            flash(
-                _(
-                    "Enviamos um e-mail sobre o fim do seu teste grátis. "
-                    "Confira sua caixa de entrada."
-                ),
-                "info",
-            )
-    except Exception:
-        app.logger.exception("Lembrete de trial no login")
+    bid = int(barbearia_id)
+
+    def _worker():
+        try:
+            from trial_reminder_service import processar_lembrete_barbearia
+
+            processar_lembrete_barbearia(bid)
+        except Exception:
+            app.logger.exception("Lembrete de trial em background no login")
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 def _inicializar_schema_aplicacao():
@@ -1098,12 +1106,14 @@ def obter_foto_capa(cursor):
         print(f"Erro ao obter foto de capa: {e}")
         return None
 
+
 # Função para criar links amigáveis (SaaS)
 def slugify(text):
     text = text.lower().strip()
     text = re.sub(r'[^\w\s-]', '', text)
     text = re.sub(r'[\s_-]+', '-', text)
     return text
+
 
 # 3. ROTA PARA TROCAR O IDIOMA (PT | EN | ES)
 @app.route("/mudar_idioma/<string:lang>")
@@ -1120,6 +1130,7 @@ def mudar_idioma(lang):
     if request.referrer:
         return redirect(request.referrer)
     return redirect(url_for("home"))
+
 
 # -------------------------- ROTAS DO SAAS / CADASTRO --------------------------
 
@@ -1436,7 +1447,7 @@ def bloqueio_assinatura():
     if not barbearia_id:
         return redirect(url_for("login"))
 
-    conn, cursor = _open_db()
+    conn, cursor = _open_db(garantir_schema=False)
     from subscriptions import admin_tem_acesso_painel
 
     if admin_tem_acesso_painel(cursor, barbearia_id):
@@ -1456,16 +1467,18 @@ def login():
     if request.method == "POST":
         email = request.form.get("email")
         senha = request.form.get("password")
-        conn, cursor = _open_db()
+        conn, cursor = _open_db(garantir_schema=False)
         try:
             usuario = auth.buscar_usuario_por_email(email, conn=conn)
 
             senha_armazenada = (usuario or {}).get("senha")
             if usuario and _senha_confere(senha_armazenada, senha):
                 user_id = int(usuario["id"])
-                bid_db = auth.barbearia_id_do_usuario(
-                    user_id, conn=conn, tentar_corrigir=True
-                )
+                bid_db = usuario.get("barbearia_id")
+                if bid_db is None:
+                    bid_db = auth.barbearia_id_do_usuario(
+                        user_id, conn=conn, tentar_corrigir=True
+                    )
                 if bid_db is None:
                     safe_rollback(conn)
                     app.logger.warning(
@@ -1475,7 +1488,7 @@ def login():
                     return _logout_por_falta_vinculo()
 
                 try:
-                    usuario["barbearia_id"] = bid_db
+                    usuario["barbearia_id"] = int(bid_db)
                     if not usuario.get("role"):
                         cursor.execute("SELECT role FROM usuarios WHERE id = ?", (user_id,))
                         r_role = cursor.fetchone()
@@ -1486,17 +1499,14 @@ def login():
                     session["user_id"] = user_id
                     session.modified = True
 
-                    bid_final = auth.barbearia_id_do_usuario(
-                        user_id, conn=conn, tentar_corrigir=False
-                    )
-                    if bid_final is None or not session.get("barbearia_id"):
+                    if not session.get("barbearia_id"):
                         safe_rollback(conn)
                         return _logout_por_falta_vinculo()
 
                     app.logger.info(
                         "Login OK user_id=%s barbearia_id=%s",
                         user_id,
-                        bid_final,
+                        bid_db,
                     )
                     safe_commit(conn)
                     _processar_lembrete_trial_login(session.get("barbearia_id"))
@@ -1640,6 +1650,7 @@ def logout():
         return redirect(url_for("barbearia_home", identificador=identificador))
     return redirect(url_for("home"))
 
+
 # -------------------------- AGENDA BARBEIRO (legado → painel unificado) --------------------------
 @app.route("/agenda")
 def agenda():
@@ -1672,7 +1683,6 @@ def admin_agenda():
 
     try:
         with db_adapter.connection_scope() as conn:
-            db_adapter.ensure_app_schema(conn)
             cursor = db_adapter.cursor(conn)
             bloqueio_vinculo = _sincronizar_barbearia_sessao(cursor)
             if bloqueio_vinculo:
@@ -2376,6 +2386,7 @@ def sucesso_agendamento(agendamento_id):
         whatsapp_lembrete=whatsapp_lembrete,
     )
 
+
 # -------------------------- WHATSAPP / EDITAR / EXCLUIR --------------------------
 @app.route("/editar/<string:data>/<string:hora>", methods=["GET", "POST"])
 def editar(data, hora):
@@ -2408,6 +2419,7 @@ def editar(data, hora):
     )
     return render_template("editar.html", cliente=cliente, data=data, hora=hora, barbeiro_id=barbeiro_id)
 
+
 @app.route("/excluir/<string:data>/<string:hora>")
 def excluir(data, hora):
     bloqueio = _exigir_login_barbearia()
@@ -2420,6 +2432,7 @@ def excluir(data, hora):
         return redirect(url_for("acesso_negado"))
     agenda_service.excluir_cliente_slot(data, hora, int(barbeiro_id), barbearia_id)
     return redirect(url_for("admin_agenda"))
+
 
 @app.route("/whatsapp/<string:data>/<string:hora>")
 def enviar_whatsapp(data, hora):
@@ -2448,6 +2461,7 @@ def enviar_whatsapp(data, hora):
     except Exception:
         return "❌ Erro ao enviar."
 
+
 # -------------------------- MARCAR AGENDAMENTO CLIENTE --------------------------
 @app.route("/marcar")
 def marcar():
@@ -2464,7 +2478,7 @@ def marcar():
 
 @app.route("/b/<identificador>/marcar")
 def marcar_barbearia(identificador):
-    conn, cursor = _open_db()
+    conn, cursor = _open_db(garantir_schema=False)
     barbearia = auth.resolver_barbearia(identificador, conn=conn)
     if not barbearia:
         safe_close(conn)
@@ -2503,6 +2517,7 @@ def marcar_barbearia(identificador):
         barbearia_slug=slug_exib,
     )
 
+
 # -------------------------- EXPORTAR PDF / EXCEL --------------------------
 @app.route("/exportar_excel")
 def exportar_excel():
@@ -2528,9 +2543,11 @@ def exportar_excel():
     output.seek(0)
     return send_file(output, download_name="agenda.xlsx", as_attachment=True)
 
+
 @app.route("/pdf_hoje")
 def pdf_hoje():
     return redirect(url_for("pdf_diario", data=datetime.today().strftime("%Y-%m-%d")))
+
 
 @app.route("/pdf_diario/<string:data>")
 def pdf_diario(data):
@@ -2550,6 +2567,7 @@ def pdf_diario(data):
     c.save()
     output.seek(0)
     return send_file(output, download_name=f"agenda_{data}.pdf", as_attachment=True)
+
 
 # -------------------------- FINANCEIRO ADMIN --------------------------
 CATEGORIAS_FINANCEIRAS = ("Serviço", "Produto", "Despesa")
@@ -3348,6 +3366,7 @@ def financeiro_exportar_pdf():
         download_name=nome,
     )
 
+
 # -------------------------- DINÂMICA DA GALERIA --------------------------
 @app.route("/admin/galeria", methods=["GET", "POST"])
 @requer_plano
@@ -3370,11 +3389,11 @@ def admin_galeria():
             upload_dir = 'static/uploads/galeria'
             if not os.path.exists(upload_dir):
                 os.makedirs(upload_dir)
-                
+
             extensao = file.filename.rsplit('.', 1)[1].lower() if '.' in file.filename else 'jpg'
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             filename = f"foto_{categoria}_{timestamp}.{extensao}"
-            
+
             file.save(os.path.join(upload_dir, filename))
 
             cursor.execute(
@@ -3392,7 +3411,7 @@ def admin_galeria():
         conn=conn,
     )
     safe_close(conn)
-    
+
     galeria = {"corte": [], "corte_barba": [], "sobrancelha": [], "outros": []}
     for f in todas_fotos or []:
         cat = db_adapter.row_get(f, "categoria", index=1)
@@ -3401,8 +3420,9 @@ def admin_galeria():
                 "id": db_adapter.row_get(f, "id", index=0),
                 "foto": db_adapter.row_get(f, "caminho_foto", index=2),
             })
-            
+
     return render_template("admin_galeria.html", galeria=galeria)
+
 
 @app.route("/eliminar_foto/<int:foto_id>", methods=["POST", "GET"])
 @requer_plano
@@ -3423,25 +3443,26 @@ def eliminar_foto(foto_id):
         fetch="one",
         conn=conn,
     )
-    
+
     if foto:
         nome_arquivo = db_adapter.row_get(foto, "caminho_foto", index=0)
         caminho_completo = os.path.join('static/uploads/galeria', nome_arquivo)
-        
+
         if os.path.exists(caminho_completo):
             try:
                 os.remove(caminho_completo)
             except Exception as e:
                 print(f"Erro ao deletar arquivo físico: {e}")
-            
+
         cursor.execute(
             "DELETE FROM tb_galeria WHERE id = ? AND barbearia_id = ?",
             (foto_id, barbearia_id),
         )
         safe_commit(conn)
-        
+
     safe_close(conn)
     return redirect(url_for("admin_galeria"))
+
 
 # -------------------------- CATÁLOGO (SERVIÇOS / PRODUTOS) --------------------------
 @app.route("/admin/configuracoes/catalogo/servico", methods=["POST"])
@@ -3545,9 +3566,9 @@ def admin_configuracoes():
     bloqueio = _exigir_admin()
     if bloqueio:
         return bloqueio
-        
+
     conn, cursor = _open_db()
-    
+
     barbearia_id_alvo = _barbearia_id_admin_obrigatorio()
     if not barbearia_id_alvo:
         safe_close(conn)
@@ -3666,28 +3687,27 @@ def admin_configuracoes():
             upload_dir = 'static/uploads/capa'
             if not os.path.exists(upload_dir):
                 os.makedirs(upload_dir)
-                
+
             extensao = file_capa.filename.rsplit('.', 1)[1].lower() if '.' in file_capa.filename else 'jpg'
             filename = f"capa_barbearia_{barbearia_id_alvo}.{extensao}"
-            
+
             # Salva o arquivo físico na pasta
             file_capa.save(os.path.join(upload_dir, filename))
-            
+
             # Verifica se já existe o registro 'foto_capa' na tb_configuracoes
             cursor.execute("SELECT COUNT(*) FROM tb_configuracoes WHERE chave = 'foto_capa'")
             existe_config = cursor.fetchone()[0]
-            
+
             if existe_config > 0:
                 cursor.execute("UPDATE tb_configuracoes SET valor = ? WHERE chave = 'foto_capa'", (filename,))
             else:
                 cursor.execute("INSERT INTO tb_configuracoes (chave, valor) VALUES ('foto_capa', ?)", (filename,))
-        
+
         conn.commit()
         conn.close()
         return redirect(url_for("admin_configuracoes"))
-        
+
     # --- GERENCIAMENTO DO SINAL DO GET (CARREGAMENTO DA TELA) ---
-    # Busca o nome atual da barbearia
     configs = _carregar_configs_home(cursor, barbearia_id_alvo)
 
     cursor.execute("SELECT valor FROM tb_configuracoes WHERE chave = 'foto_capa'")
@@ -3727,10 +3747,12 @@ def admin_configuracoes():
         url_agendar_publica=url_agendar_publica,
     )
 
+
 @app.route("/admin/clientes")
 @requer_plano
 def admin_clientes():
     return render_template("admin_clientes.html")
+
 
 @app.route("/health/db", methods=["GET"])
 def health_db():
@@ -3789,7 +3811,7 @@ def health_db():
 
 @app.route("/cron/trial-reminders", methods=["GET", "POST"])
 def cron_trial_reminders():
-    """Cron (Vercel): envia e-mails de trial a 2 dias do fim. Header: Authorization: Bearer CRON_SECRET."""
+    """Cron: envia e-mails de trial a 2 dias do fim. Header: Authorization: Bearer CRON_SECRET."""
     token = (request.headers.get("Authorization") or "").replace("Bearer", "").strip()
     if not cfg.CRON_SECRET or token != cfg.CRON_SECRET:
         return {"error": "unauthorized"}, 401
@@ -3895,7 +3917,7 @@ def admin_assinatura():
         flash(_("Sessão inválida. Faça login novamente."), "error")
         return redirect(url_for("login"))
 
-    conn, cursor = _open_db()
+    conn, cursor = _open_db(garantir_schema=False)
     assinatura = obter_assinatura(cursor, int(barbearia_id))
     safe_close(conn)
     resumo = resumo_plano_admin(barbearia_id)
@@ -3907,6 +3929,7 @@ def admin_assinatura():
         preco_mensal=cfg.PLANO_MENSAL_VALOR,
         plano_resumo=resumo,
     )
+
 
 # -------------------------- RODAR --------------------------
 if __name__ == "__main__":
