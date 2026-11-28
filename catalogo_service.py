@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 import db_adapter as db
-from database import PRODUTOS_PADRAO, SERVICOS_PADRAO, obter_id_inserido
+from database import PRODUTOS_PADRAO, SERVICOS_PADRAO, obter_id_inserido, safe_commit
 
 
 def _ifnull_preco(expr: str = "preco") -> str:
@@ -48,6 +48,61 @@ def _tem_tabela(nome: str, *, conn=None) -> bool:
     return db.coluna_existe(nome, "barbearia_id", conn=conn)
 
 
+def _garantir_servicos_iniciais(barbearia_id: int, *, conn=None) -> None:
+    """Popula serviços padrão no banco caso o estabelecimento ainda não tenha nenhum."""
+    def _run(c):
+        cur = db.cursor(c)
+        cur.execute(
+            "SELECT COUNT(*) FROM servicos WHERE barbearia_id = ?",
+            (int(barbearia_id),),
+        )
+        total = int((cur.fetchone() or [0])[0] or 0)
+        if total == 0:
+            for ordem, nome in enumerate(SERVICOS_PADRAO):
+                preco = _preco_padrao_servico(nome)
+                cur.execute(
+                    """
+                    INSERT INTO servicos (barbearia_id, nome, ativo, ordem, preco)
+                    VALUES (?, ?, 1, ?, ?)
+                    """,
+                    (int(barbearia_id), nome, ordem, float(preco)),
+                )
+            safe_commit(c)
+
+    if conn is not None:
+        _run(conn)
+    else:
+        with db.connection_scope() as c:
+            _run(c)
+
+
+def _garantir_produtos_iniciais(barbearia_id: int, *, conn=None) -> None:
+    """Popula produtos padrão no banco caso o estabelecimento ainda não tenha nenhum."""
+    def _run(c):
+        cur = db.cursor(c)
+        cur.execute(
+            "SELECT COUNT(*) FROM produtos WHERE barbearia_id = ?",
+            (int(barbearia_id),),
+        )
+        total = int((cur.fetchone() or [0])[0] or 0)
+        if total == 0:
+            for ordem, (nome, preco) in enumerate(PRODUTOS_PADRAO):
+                cur.execute(
+                    """
+                    INSERT INTO produtos (barbearia_id, nome, ativo, ordem, preco)
+                    VALUES (?, ?, 1, ?, ?)
+                    """,
+                    (int(barbearia_id), nome, ordem, float(preco)),
+                )
+            safe_commit(c)
+
+    if conn is not None:
+        _run(conn)
+    else:
+        with db.connection_scope() as c:
+            _run(c)
+
+
 def listar_servicos(
     barbearia_id: int, *, apenas_ativos: bool = False, conn=None
 ) -> list[dict[str, Any]]:
@@ -56,6 +111,9 @@ def listar_servicos(
             {"id": None, "nome": n, "preco": _preco_padrao_servico(n), "ativo": 1, "ordem": i}
             for i, n in enumerate(SERVICOS_PADRAO)
         ]
+
+    _garantir_servicos_iniciais(barbearia_id, conn=conn)
+
     ativo_expr = _ifnull_ativo("ativo")
     sql = f"""
         SELECT id, nome, {_ifnull_preco('preco')} AS preco, {ativo_expr} AS ativo, ordem
@@ -67,13 +125,7 @@ def listar_servicos(
         sql += f" AND {ativo_expr} = 1"
     sql += " ORDER BY ordem, nome"
     rows = db.execute_query(sql, tuple(params), conn=conn)
-    itens = [_row_item(r) for r in rows or []]
-    if itens:
-        return itens
-    return [
-        {"id": None, "nome": n, "preco": _preco_padrao_servico(n), "ativo": 1, "ordem": i}
-        for i, n in enumerate(SERVICOS_PADRAO)
-    ]
+    return [_row_item(r) for r in rows or []]
 
 
 def listar_produtos(
@@ -84,6 +136,9 @@ def listar_produtos(
             {"id": None, "nome": n, "preco": float(p), "ativo": 1, "ordem": i}
             for i, (n, p) in enumerate(PRODUTOS_PADRAO)
         ]
+
+    _garantir_produtos_iniciais(barbearia_id, conn=conn)
+
     ativo_expr = _ifnull_ativo("ativo")
     sql = f"""
         SELECT id, nome, {_ifnull_preco('preco')} AS preco, {ativo_expr} AS ativo, ordem
@@ -95,13 +150,7 @@ def listar_produtos(
         sql += f" AND {ativo_expr} = 1"
     sql += " ORDER BY ordem, nome"
     rows = db.execute_query(sql, tuple(params), conn=conn)
-    itens = [_row_item(r) for r in rows or []]
-    if itens:
-        return itens
-    return [
-        {"id": None, "nome": n, "preco": float(p), "ativo": 1, "ordem": i}
-        for i, (n, p) in enumerate(PRODUTOS_PADRAO)
-    ]
+    return [_row_item(r) for r in rows or []]
 
 
 def listar_servicos_agenda(barbearia_id: int, *, conn=None) -> list[dict[str, Any]]:
