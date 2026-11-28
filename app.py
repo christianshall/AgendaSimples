@@ -1736,7 +1736,11 @@ def admin_agenda():
                         "valor_produto": v_prod,
                     })
 
-            barbeiros = _listar_profissionais(cursor, barbearia_id)
+            todos_barbeiros = _listar_profissionais(cursor, barbearia_id)
+            if filtrar_meus and user_id is not None:
+                barbeiros = [b for b in todos_barbeiros if int(b["id"]) == int(user_id)]
+            else:
+                barbeiros = todos_barbeiros
             servicos_detalhados = _listar_servicos_detalhados(cursor, barbearia_id)
             produtos_detalhados = _listar_produtos_detalhados(cursor, barbearia_id)
             barbearia = auth.buscar_barbearia_por_id(barbearia_id, conn=conn)
