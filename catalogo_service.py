@@ -31,11 +31,13 @@ def _preco_padrao_servico(nome: str) -> float:
 
 def _row_item(row, com_id: bool = True) -> dict[str, Any]:
     if com_id:
+        ativo_raw = db.row_get(row, "ativo", index=3)
+        ativo_val = 1 if ativo_raw is None else int(ativo_raw)
         return {
             "id": db.row_get(row, "id", index=0),
             "nome": (db.row_get(row, "nome", index=1) or "").strip(),
             "preco": float(db.row_get(row, "preco", index=2) or 0),
-            "ativo": int(db.row_get(row, "ativo", index=3) or 1),
+            "ativo": ativo_val,
             "ordem": int(db.row_get(row, "ordem", index=4) or 0),
         }
     return {
@@ -104,7 +106,7 @@ def _garantir_produtos_iniciais(barbearia_id: int, *, conn=None) -> None:
 
 
 def listar_servicos(
-    barbearia_id: int, *, apenas_ativos: bool = False, conn=None
+    barbearia_id: int, *, apenas_ativos: bool = True, conn=None
 ) -> list[dict[str, Any]]:
     if not _tem_tabela("servicos", conn=conn):
         return [
@@ -129,7 +131,7 @@ def listar_servicos(
 
 
 def listar_produtos(
-    barbearia_id: int, *, apenas_ativos: bool = False, conn=None
+    barbearia_id: int, *, apenas_ativos: bool = True, conn=None
 ) -> list[dict[str, Any]]:
     if not _tem_tabela("produtos", conn=conn):
         return [
@@ -347,7 +349,7 @@ def excluir_servico(item_id: int, barbearia_id: int, *, conn=None) -> None:
         db.ensure_app_schema(c)
         cur = db.cursor(c)
         cur.execute(
-            "UPDATE servicos SET ativo = 0 WHERE id = ? AND barbearia_id = ?",
+            "DELETE FROM servicos WHERE id = ? AND barbearia_id = ?",
             (int(item_id), int(barbearia_id)),
         )
         safe_commit(c)
@@ -364,7 +366,7 @@ def excluir_produto(item_id: int, barbearia_id: int, *, conn=None) -> None:
         db.ensure_app_schema(c)
         cur = db.cursor(c)
         cur.execute(
-            "UPDATE produtos SET ativo = 0 WHERE id = ? AND barbearia_id = ?",
+            "DELETE FROM produtos WHERE id = ? AND barbearia_id = ?",
             (int(item_id), int(barbearia_id)),
         )
         safe_commit(c)
