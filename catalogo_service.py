@@ -6,6 +6,10 @@ from typing import Any, Optional
 import db_adapter as db
 from database import PRODUTOS_PADRAO, SERVICOS_PADRAO, obter_id_inserido
 
+# Cache em memória para evitar SELECT COUNT(*) no Turso a cada requisição
+_SERVICOS_SEED_OK: set[int] = set()
+_PRODUTOS_SEED_OK: set[int] = set()
+
 
 def _ifnull_preco(expr: str = "preco") -> str:
     if db.get_backend() == "sqlserver":
@@ -46,20 +50,18 @@ def _row_item(row, com_id: bool = True) -> dict[str, Any]:
     }
 
 
-def _tem_tabela(nome: str, *, conn=None) -> bool:
-    return db.coluna_existe(nome, "barbearia_id", conn=conn)
-
-
 def _garantir_servicos_iniciais(barbearia_id: int, *, conn=None) -> None:
-    """Popula serviços padrão no banco caso o estabelecimento ainda não tenha nenhum."""
+    bid = int(barbearia_id)
+    if bid in _SERVICOS_SEED_OK:
+        return
+
     def _run(c):
         cur = db.cursor(c)
         cur.execute(
-            "SELECT COUNT(*) FROM servicos WHERE barbearia_id = ?",
-            (int(barbearia_id),),
+            "SELECT 1 FROM servicos WHERE barbearia_id = ? LIMIT 1",
+            (bid,),
         )
-        total = int((cur.fetchone() or [0])[0] or 0)
-        if total == 0:
+        if cur.fetchone() is None:
             for ordem, nome in enumerate(SERVICOS_PADRAO):
                 preco = _preco_padrao_servico(nome)
                 cur.execute(
@@ -67,10 +69,11 @@ def _garantir_servicos_iniciais(barbearia_id: int, *, conn=None) -> None:
                     INSERT INTO servicos (barbearia_id, nome, ativo, ordem, preco)
                     VALUES (?, ?, 1, ?, ?)
                     """,
-                    (int(barbearia_id), nome, ordem, float(preco)),
+                    (bid, nome, ordem, float(preco)),
                 )
             if hasattr(c, "commit"):
                 c.commit()
+        _SERVICOS_SEED_OK.add(bid)
 
     if conn is not None:
         _run(conn)
@@ -80,25 +83,28 @@ def _garantir_servicos_iniciais(barbearia_id: int, *, conn=None) -> None:
 
 
 def _garantir_produtos_iniciais(barbearia_id: int, *, conn=None) -> None:
-    """Popula produtos padrão no banco caso o estabelecimento ainda não tenha nenhum."""
+    bid = int(barbearia_id)
+    if bid in _PRODUTOS_SEED_OK:
+        return
+
     def _run(c):
         cur = db.cursor(c)
         cur.execute(
-            "SELECT COUNT(*) FROM produtos WHERE barbearia_id = ?",
-            (int(barbearia_id),),
+            "SELECT 1 FROM produtos WHERE barbearia_id = ? LIMIT 1",
+            (bid,),
         )
-        total = int((cur.fetchone() or [0])[0] or 0)
-        if total == 0:
+        if cur.fetchone() is None:
             for ordem, (nome, preco) in enumerate(PRODUTOS_PADRAO):
                 cur.execute(
                     """
                     INSERT INTO produtos (barbearia_id, nome, ativo, ordem, preco)
                     VALUES (?, ?, 1, ?, ?)
                     """,
-                    (int(barbearia_id), nome, ordem, float(preco)),
+                    (bid, nome, ordem, float(preco)),
                 )
             if hasattr(c, "commit"):
                 c.commit()
+        _PRODUTOS_SEED_OK.add(bid)
 
     if conn is not None:
         _run(conn)
@@ -110,12 +116,6 @@ def _garantir_produtos_iniciais(barbearia_id: int, *, conn=None) -> None:
 def listar_servicos(
     barbearia_id: int, *, apenas_ativos: bool = True, conn=None
 ) -> list[dict[str, Any]]:
-    if not _tem_tabela("servicos", conn=conn):
-        return [
-            {"id": None, "nome": n, "preco": _preco_padrao_servico(n), "ativo": 1, "ordem": i}
-            for i, n in enumerate(SERVICOS_PADRAO)
-        ]
-
     _garantir_servicos_iniciais(barbearia_id, conn=conn)
 
     ativo_expr = _ifnull_ativo("ativo")
@@ -135,12 +135,6 @@ def listar_servicos(
 def listar_produtos(
     barbearia_id: int, *, apenas_ativos: bool = True, conn=None
 ) -> list[dict[str, Any]]:
-    if not _tem_tabela("produtos", conn=conn):
-        return [
-            {"id": None, "nome": n, "preco": float(p), "ativo": 1, "ordem": i}
-            for i, (n, p) in enumerate(PRODUTOS_PADRAO)
-        ]
-
     _garantir_produtos_iniciais(barbearia_id, conn=conn)
 
     ativo_expr = _ifnull_ativo("ativo")
@@ -176,22 +170,19 @@ def obter_preco_servico(barbearia_id: int, nome_servico: str, *, conn=None) -> f
     nome = (nome_servico or "").strip()
     if not nome:
         return 0.0
-    if _tem_tabela("servicos", conn=conn) and db.coluna_existe(
-        "servicos", "preco", conn=conn
-    ):
-        row = db.execute_query(
-            f"""
-            SELECT {_ifnull_preco('preco')} FROM servicos
-            WHERE barbearia_id = ? AND LOWER(TRIM(nome)) = LOWER(?)
-              AND {_ifnull_ativo('ativo')} = 1
-            LIMIT 1
-            """,
-            (int(barbearia_id), nome),
-            fetch="one",
-            conn=conn,
-        )
-        if row is not None:
-            return float(db.row_get(row, "preco", index=0) or 0)
+    row = db.execute_query(
+        f"""
+        SELECT {_ifnull_preco('preco')} FROM servicos
+        WHERE barbearia_id = ? AND LOWER(TRIM(nome)) = LOWER(?)
+          AND {_ifnull_ativo('ativo')} = 1
+        LIMIT 1
+        """,
+        (int(barbearia_id), nome),
+        fetch="one",
+        conn=conn,
+    )
+    if row is not None:
+        return float(db.row_get(row, "preco", index=0) or 0)
     return _preco_padrao_servico(nome)
 
 
@@ -199,20 +190,19 @@ def obter_preco_produto(barbearia_id: int, nome_produto: str, *, conn=None) -> f
     nome = (nome_produto or "").strip()
     if not nome:
         return 0.0
-    if _tem_tabela("produtos", conn=conn):
-        row = db.execute_query(
-            f"""
-            SELECT {_ifnull_preco('preco')} FROM produtos
-            WHERE barbearia_id = ? AND LOWER(TRIM(nome)) = LOWER(?)
-              AND {_ifnull_ativo('ativo')} = 1
-            LIMIT 1
-            """,
-            (int(barbearia_id), nome),
-            fetch="one",
-            conn=conn,
-        )
-        if row is not None:
-            return float(db.row_get(row, "preco", index=0) or 0)
+    row = db.execute_query(
+        f"""
+        SELECT {_ifnull_preco('preco')} FROM produtos
+        WHERE barbearia_id = ? AND LOWER(TRIM(nome)) = LOWER(?)
+          AND {_ifnull_ativo('ativo')} = 1
+        LIMIT 1
+        """,
+        (int(barbearia_id), nome),
+        fetch="one",
+        conn=conn,
+    )
+    if row is not None:
+        return float(db.row_get(row, "preco", index=0) or 0)
     for n, p in PRODUTOS_PADRAO:
         if n.strip().lower() == nome.lower():
             return float(p)
@@ -388,8 +378,6 @@ def seed_catalogo_padrao(cursor, barbearia_id: int) -> None:
 
     seed_servicos_horarios_padrao(cursor, barbearia_id)
 
-    if not _tem_tabela("produtos"):
-        return
     cursor.execute(
         "SELECT COUNT(*) FROM produtos WHERE barbearia_id = ?",
         (barbearia_id,),
