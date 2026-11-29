@@ -1,16 +1,21 @@
 """
-Camada única de acesso ao banco: Turso (SQLite/libsql) em produção ou SQL Server local.
+Camada única de acesso ao banco: Supabase (PostgreSQL), Turso (SQLite/libsql) ou SQL Server local.
 
-O app escreve SQL no dialeto SQLite; execute_query traduz automaticamente para T-SQL
-quando o backend local for SQL Server.
+O app escreve SQL no dialeto SQLite; execute_query e AdapterCursor traduzem
+automaticamente para PostgreSQL (Supabase) ou T-SQL (SQL Server).
 """
 from __future__ import annotations
 
 import os
 import re
-import sqlite3
 from contextlib import contextmanager
 from typing import Any, Iterable, Literal, Optional
+
+try:
+    import psycopg2
+    import psycopg2.extras
+except ImportError:
+    psycopg2 = None
 
 try:
     import pyodbc
@@ -26,13 +31,29 @@ from database import (
     usar_banco_remoto,
 )
 
-Backend = Literal["turso", "sqlite", "sqlserver"]
+Backend = Literal["postgres", "turso", "sqlite", "sqlserver"]
 
 _LOGGED_BACKEND: Optional[str] = None
 
 
+def _postgres_url() -> str:
+    url = (
+        os.environ.get("SUPABASE_DATABASE_URL")
+        or os.environ.get("POSTGRES_URL")
+        or os.environ.get("DATABASE_URL")
+        or ""
+    ).strip()
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return url
+    return ""
+
+
 def get_backend() -> Backend:
-    """turso | sqlite | sqlserver conforme variáveis de ambiente."""
+    """postgres | turso | sqlite | sqlserver conforme variáveis de ambiente."""
+    if _postgres_url():
+        return "postgres"
     if usar_banco_remoto() or (os.environ.get("TURSO_DATABASE_URL") or "").strip():
         url = (os.environ.get("TURSO_DATABASE_URL") or os.environ.get("DATABASE_URL") or "").strip()
         token = (os.environ.get("TURSO_AUTH_TOKEN") or "").strip()
@@ -78,12 +99,37 @@ def _log_backend_once() -> None:
     if _LOGGED_BACKEND == backend:
         return
     _LOGGED_BACKEND = backend
-    if backend == "turso":
+    if backend == "postgres":
+        print("Conectado ao Supabase (PostgreSQL) em Produção")
+    elif backend == "turso":
         print("Conectado ao Turso em Produção")
     elif backend == "sqlserver":
         print("Usando SQL Server em Desenvolvimento")
     else:
         print("Usando Banco Local em Desenvolvimento (SQLite)")
+
+
+def _replace_qmarks_with_percent_s(sql: str) -> str:
+    """Substitui ? por %s fora de literais entre aspas simples."""
+    out = []
+    in_single = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            if in_single and i + 1 < n and sql[i + 1] == "'":
+                out.append("''")
+                i += 2
+                continue
+            in_single = not in_single
+            out.append(ch)
+        elif ch == "?" and not in_single:
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _limits_to_top(sql: str, max_passes: int = 24) -> str:
@@ -115,16 +161,41 @@ def _limits_to_top(sql: str, max_passes: int = 24) -> str:
 
 
 def translate_sql(sql: str, backend: Optional[Backend] = None) -> str:
-    """
-    Traduz SQL canônico (SQLite) para o dialeto do backend ativo.
-  - LIMIT n  <->  TOP n
-  - substr(COALESCE(col,''),1,10)  ->  CONVERT(VARCHAR(10), col, 23) no SQL Server
-  - [Coluna]  ->  Coluna
-  - IFNULL  ->  ISNULL (SQL Server)
-  - ADD COLUMN  ->  ADD (SQL Server)
-    """
+    """Traduz SQL canônico (SQLite) para o dialeto do backend ativo."""
     backend = backend or get_backend()
     out = sql.strip()
+
+    if backend == "postgres":
+        out = re.sub(r"\[([^\]]+)\]", r"\1", out)
+        out = re.sub(
+            r"\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b",
+            "SERIAL PRIMARY KEY",
+            out,
+            flags=re.IGNORECASE,
+        )
+        out = re.sub(r"\bIFNULL\s*\(", "COALESCE(", out, flags=re.IGNORECASE)
+        out = re.sub(r"\bISNULL\s*\(", "COALESCE(", out, flags=re.IGNORECASE)
+        out = re.sub(
+            r"\bSELECT\s+last_insert_rowid\s*\(\s*\)",
+            "SELECT LASTVAL()",
+            out,
+            flags=re.IGNORECASE,
+        )
+        out = re.sub(
+            r"substr\s*\(\s*COALESCE\s*\(\s*([^,]+?)\s*,\s*''\s*\)\s*,\s*1\s*,\s*10\s*\)",
+            r"SUBSTRING(COALESCE(CAST(\1 AS TEXT), '') FROM 1 FOR 10)",
+            out,
+            flags=re.IGNORECASE,
+        )
+        out = re.sub(
+            r"\bsubstr\s*\(\s*([^,]+?)\s*,\s*1\s*,\s*10\s*\)",
+            r"SUBSTRING(CAST(\1 AS TEXT) FROM 1 FOR 10)",
+            out,
+            flags=re.IGNORECASE,
+        )
+        out = re.sub(r"\bClientes\b", "clientes", out)
+        out = _replace_qmarks_with_percent_s(out)
+        return out
 
     if backend == "sqlserver":
         out = re.sub(r"\[([^\]]+)\]", r"\1", out)
@@ -136,11 +207,9 @@ def translate_sql(sql: str, backend: Optional[Backend] = None) -> str:
         )
         out = re.sub(r"\bIFNULL\s*\(", "ISNULL(", out, flags=re.IGNORECASE)
         out = re.sub(r"\bADD\s+COLUMN\b", "ADD", out, flags=re.IGNORECASE)
-
         out = _limits_to_top(out)
         return out
 
-    # turso / sqlite: aceitar SQL Server legado
     top_match = re.search(r"^\s*SELECT\s+TOP\s+(\d+)\s+", out, re.IGNORECASE)
     if top_match:
         n = top_match.group(1)
@@ -151,18 +220,151 @@ def translate_sql(sql: str, backend: Optional[Backend] = None) -> str:
     return out
 
 
+class _PgRow(dict):
+    """Linha híbrida para PostgreSQL: suporta row['col'], row[0] e row.col."""
+
+    def __init__(self, columns: list[str], values: tuple[Any, ...]):
+        super().__init__(zip(columns, values))
+        self._values = tuple(values)
+        self._columns = list(columns)
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._values[key]
+        if key in self:
+            return super().__getitem__(key)
+        kl = str(key).lower()
+        for k, v in self.items():
+            if k.lower() == kl:
+                return v
+        raise KeyError(key)
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+
+class PostgresCursorWrapper:
+    """Cursor PostgreSQL compatível com código legado SQLite/Turso."""
+
+    def __init__(self, pg_cursor, conn):
+        self._cursor = pg_cursor
+        self._conn = conn
+        self.lastrowid = None
+        self.rowcount = 0
+
+    def execute(self, sql: str, params=()):
+        sql_exec = translate_sql(sql, "postgres")
+        params_tuple = tuple(params) if params is not None else ()
+
+        is_insert = bool(re.match(r"^\s*INSERT\s+INTO\b", sql_exec, re.IGNORECASE))
+        has_returning = bool(re.search(r"\bRETURNING\b", sql_exec, re.IGNORECASE))
+        has_id_col = not bool(
+            re.match(r"^\s*INSERT\s+INTO\s+tb_configuracoes\b", sql_exec, re.IGNORECASE)
+        )
+
+        if is_insert and not has_returning and has_id_col:
+            sql_try = sql_exec.rstrip().rstrip(";") + " RETURNING id"
+            try:
+                self._cursor.execute(sql_try, params_tuple)
+                row = self._cursor.fetchone()
+                self.lastrowid = int(row[0]) if row and row[0] is not None else None
+                self.rowcount = getattr(self._cursor, "rowcount", 0) or 0
+                return self
+            except Exception:
+                self._conn.rollback()
+
+        self._cursor.execute(sql_exec, params_tuple)
+        self.rowcount = getattr(self._cursor, "rowcount", 0) or 0
+        if not is_insert:
+            self.lastrowid = None
+        return self
+
+    def executemany(self, sql: str, seq_of_parameters):
+        for p in seq_of_parameters:
+            self.execute(sql, p)
+        return self
+
+    def executescript(self, sql: str):
+        for stmt in sql.split(";"):
+            chunk = stmt.strip()
+            if chunk:
+                self.execute(chunk)
+        return self
+
+    def _wrap(self, row):
+        if row is None:
+            return None
+        if self._cursor.description:
+            cols = [d[0] for d in self._cursor.description]
+            return _PgRow(cols, row)
+        return row
+
+    def fetchone(self):
+        return self._wrap(self._cursor.fetchone())
+
+    def fetchall(self):
+        return [self._wrap(r) for r in (self._cursor.fetchall() or [])]
+
+    @property
+    def description(self):
+        return self._cursor.description
+
+
+class PostgresConnectionWrapper:
+    """Conexão PostgreSQL com autocommit=False e cursor compatível."""
+
+    def __init__(self, raw_conn):
+        self._conn = raw_conn
+
+    def cursor(self):
+        return PostgresCursorWrapper(self._conn.cursor(), self._conn)
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
+
+def open_postgres_connection():
+    if psycopg2 is None:
+        raise RuntimeError(
+            "psycopg2-binary não instalado. Adicione psycopg2-binary ao requirements.txt."
+        )
+    url = _postgres_url()
+    if not url:
+        raise RuntimeError("DATABASE_URL / SUPABASE_DATABASE_URL não configurada.")
+    if "sslmode=" not in url:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}sslmode=require"
+    raw = psycopg2.connect(url)
+    raw.autocommit = False
+    return PostgresConnectionWrapper(raw)
+
+
 def open_sqlserver_connection():
     if pyodbc is None:
-        raise RuntimeError("pyodbc não instalado; configure Turso ou instale pyodbc.")
+        raise RuntimeError("pyodbc não instalado; configure Supabase/Turso ou instale pyodbc.")
     conn = pyodbc.connect(_sql_server_connection_string())
     conn.autocommit = False
     return conn
 
 
 def get_connection():
-    """Retorna conexão do backend ativo (pyodbc ou SQLite/Turso)."""
+    """Retorna conexão do backend ativo (PostgreSQL/Supabase, SQL Server ou SQLite/Turso)."""
     _log_backend_once()
-    if get_backend() == "sqlserver":
+    backend = get_backend()
+    if backend == "postgres":
+        return open_postgres_connection()
+    if backend == "sqlserver":
         return open_sqlserver_connection()
     return _get_connection_sqlite_turso()
 
@@ -171,7 +373,7 @@ def _row_to_dict(cursor, row) -> dict[str, Any]:
     if row is None:
         return {}
     if isinstance(row, dict):
-        return row
+        return dict(row)
     try:
         cols = [d[0] for d in cursor.description]
         return {cols[i]: row[i] for i in range(len(cols))}
@@ -186,7 +388,7 @@ def _rows_to_dicts(cursor, rows) -> list[dict[str, Any]]:
     result = []
     for row in rows or []:
         if isinstance(row, dict):
-            result.append(row)
+            result.append(dict(row))
         else:
             result.append(_row_to_dict(cursor, row))
     return result
@@ -213,7 +415,11 @@ def execute_query(
         conn = get_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute(sql_exec, params_tuple)
+        if isinstance(cursor, PostgresCursorWrapper):
+            cursor._cursor.execute(sql_exec, params_tuple)
+        else:
+            cursor.execute(sql_exec, params_tuple)
+
         if fetch == "none":
             if commit:
                 safe_commit(conn)
@@ -225,7 +431,7 @@ def execute_query(
             if row is None:
                 return None
             if isinstance(row, dict):
-                return row
+                return dict(row)
             return _row_to_dict(cursor, row)
         rows = cursor.fetchall()
         if commit:
@@ -253,6 +459,17 @@ def coluna_existe(tabela: str, coluna: str, *, conn=None) -> bool:
         conn = get_connection()
     try:
         cursor = conn.cursor()
+        if backend == "postgres":
+            cursor.execute(
+                """
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND LOWER(table_name) = LOWER(?)
+                  AND LOWER(column_name) = LOWER(?)
+                """,
+                (tabela, coluna),
+            )
+            return cursor.fetchone() is not None
         if backend == "sqlserver":
             cursor.execute(
                 """
@@ -281,9 +498,12 @@ def coluna_existe(tabela: str, coluna: str, *, conn=None) -> bool:
 
 
 def expr_data_yyyy_mm_dd(column_sql: str) -> str:
-    """Expressão de data YYYY-MM-DD compatível com SQLite/Turso e SQL Server."""
+    """Expressão de data YYYY-MM-DD compatível com PostgreSQL, SQLite/Turso e SQL Server."""
     col = column_sql.strip()
-    if get_backend() == "sqlserver":
+    backend = get_backend()
+    if backend == "postgres":
+        return f"SUBSTRING(COALESCE(CAST({col} AS TEXT), '') FROM 1 FOR 10)"
+    if backend == "sqlserver":
         return f"CONVERT(VARCHAR(10), {col}, 23)"
     return f"substr(COALESCE({col}, ''), 1, 10)"
 
@@ -313,7 +533,7 @@ def ensure_financeiro_schema(conn=None) -> None:
 
 
 def ensure_app_schema(conn=None) -> None:
-    """Garante schema completo conforme backend (Turso/SQLite ou SQL Server)."""
+    """Garante schema completo conforme backend (PostgreSQL, Turso/SQLite ou SQL Server)."""
     from database import initialize_database_schema
 
     initialize_database_schema(conn)
@@ -326,6 +546,11 @@ def row_get(row: Any, *keys, index: int = 0, default=None):
         for k in keys:
             if k and k in row:
                 return row[k]
+            if k:
+                kl = k.lower()
+                for rk, rv in row.items():
+                    if rk.lower() == kl:
+                        return rv
         vals = list(row.values())
         if index < len(vals):
             return vals[index]
@@ -343,8 +568,11 @@ class AdapterCursor:
         self.rowcount = 0
 
     def execute(self, sql, params=()):
-        sql_exec = translate_sql(sql)
-        self._cursor.execute(sql_exec, tuple(params) if params is not None else ())
+        if isinstance(self._cursor, PostgresCursorWrapper):
+            self._cursor.execute(sql, params)
+        else:
+            sql_exec = translate_sql(sql)
+            self._cursor.execute(sql_exec, tuple(params) if params is not None else ())
         self.rowcount = getattr(self._cursor, "rowcount", 0) or 0
         self.lastrowid = getattr(self._cursor, "lastrowid", None)
         return self
