@@ -1,4 +1,4 @@
-"""SQLite local ou Turso/libSQL — conexão, schema e inicialização."""
+"""PostgreSQL (Supabase), SQLite local ou Turso/libSQL — conexão, schema e inicialização."""
 import json
 import os
 import sqlite3
@@ -13,20 +13,32 @@ try:
 except Exception:
     libsql = None
 
-# SQLite local apenas em desenvolvimento.
+try:
+    import psycopg2
+except Exception:
+    psycopg2 = None
+
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 _LOCAL_SQLITE_DEFAULT = os.path.join(_BASE_DIR, "database.db")
 _LEGACY_SQLITE_PATH = os.path.join(_BASE_DIR, "agenda.db")
 DATABASE_PATH = os.environ.get("SQLITE_DATABASE_PATH", _LOCAL_SQLITE_DEFAULT)
 
-DbError = sqlite3.Error
+if psycopg2 is not None:
+    DbError = (sqlite3.Error, psycopg2.Error)
+else:
+    DbError = sqlite3.Error
 
 
 def is_producao_remota():
-    """True quando o deploy deve usar banco remoto (Vercel / TURSO_DATABASE_URL)."""
+    """True quando o deploy deve usar banco remoto (Vercel / Supabase / Turso)."""
     if os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"):
         return True
-    if (os.environ.get("TURSO_DATABASE_URL") or os.environ.get("DATABASE_URL") or "").strip():
+    if (
+        os.environ.get("SUPABASE_DATABASE_URL")
+        or os.environ.get("TURSO_DATABASE_URL")
+        or os.environ.get("DATABASE_URL")
+        or ""
+    ).strip():
         return True
     if os.environ.get("FORCE_REMOTE_DATABASE", "").lower() in ("1", "true", "yes"):
         return True
@@ -34,19 +46,16 @@ def is_producao_remota():
 
 
 def _turso_credentials():
-    """
-    URL e token do Turso/LibSQL.
-    Prioriza TURSO_DATABASE_URL e TURSO_AUTH_TOKEN.
-    Aceita aliases legados para retrocompatibilidade.
-    Token: TURSO_AUTH_TOKEN, DATABASE_AUTH_TOKEN ou LIBSQL_AUTH_TOKEN.
-    """
-    # Prioridade: TURSO_DATABASE_URL.
+    """URL e token do Turso/LibSQL."""
     database_url = (
         os.environ.get("TURSO_DATABASE_URL")
-        or os.environ.get("DATABASE_URL")
         or os.environ.get("LIBSQL_URL")
         or ""
     ).strip()
+    if not database_url:
+        db_url = (os.environ.get("DATABASE_URL") or "").strip()
+        if db_url.startswith("libsql://") or "turso.io" in db_url:
+            database_url = db_url
     auth_token = (
         os.environ.get("TURSO_AUTH_TOKEN")
         or os.environ.get("DATABASE_AUTH_TOKEN")
@@ -57,7 +66,15 @@ def _turso_credentials():
 
 
 def usar_banco_remoto():
-    """Indica se get_connection() usará Turso HTTP (não arquivo .db local)."""
+    """Indica se get_connection() usará banco remoto (PostgreSQL ou Turso)."""
+    pg_url = (
+        os.environ.get("SUPABASE_DATABASE_URL")
+        or os.environ.get("POSTGRES_URL")
+        or os.environ.get("DATABASE_URL")
+        or ""
+    ).strip()
+    if pg_url.startswith("postgres://") or pg_url.startswith("postgresql://"):
+        return True
     url, token = _turso_credentials()
     return bool(url and token)
 
@@ -76,7 +93,7 @@ def _turso_pipeline_url(database_url):
 
 
 def _turso_log_error(response, context, exc=None, payload=None):
-    """Registra resposta completa do Turso nos logs (Vercel / stdout)."""
+    """Registra resposta completa do Turso nos logs."""
     print(f"=== Erro Turso [{context}] ===")
     if exc is not None:
         print(f"Exceção: {type(exc).__name__}: {exc}")
@@ -222,7 +239,7 @@ class _CompatRow:
 
 
 class TursoHttpConnection:
-    """Cliente Turso SQL-over-HTTP (sem drivers nativos — compatível com Vercel)."""
+    """Cliente Turso SQL-over-HTTP."""
 
     def __init__(self, pipeline_url, auth_token):
         self._pipeline_url = pipeline_url
@@ -289,7 +306,6 @@ class TursoHttpConnection:
 
     @staticmethod
     def _is_execute_only(requests_body):
-        """True se o pipeline tem só executes (sem close) — retorna último result."""
         if not requests_body:
             return False
         return all(r.get("type") == "execute" for r in requests_body)
@@ -298,14 +314,12 @@ class TursoHttpConnection:
         return TursoHttpCursor(self)
 
     def commit(self):
-        """Turso HTTP confirma cada execute no pipeline; COMMIT explícito é opcional."""
         try:
             self.cursor().execute("COMMIT")
         except Exception as exc:
             print("Turso commit (ignorado — HTTP já persiste por request):", exc)
 
     def rollback(self):
-        """Sem transação multi-request no cliente HTTP."""
         print("Turso rollback: no-op no cliente HTTP")
 
     def close(self):
@@ -571,7 +585,7 @@ def _connect_sqlite():
 
 def _get_connection_sqlite_turso():
     """
-    Produção (Vercel): TURSO_DATABASE_URL + TURSO_AUTH_TOKEN.
+    Produção: TURSO_DATABASE_URL + TURSO_AUTH_TOKEN.
     Desenvolvimento: fallback local em database.db.
     """
     database_url, auth_token = _turso_credentials()
@@ -587,19 +601,22 @@ def _get_connection_sqlite_turso():
             return conn
     if is_producao_remota():
         raise sqlite3.OperationalError(
-            "Banco remoto obrigatório em produção. Configure TURSO_DATABASE_URL "
-            "(libsql://...) e TURSO_AUTH_TOKEN na Vercel."
+            "Banco remoto obrigatório em produção. Configure DATABASE_URL (Supabase) "
+            "ou TURSO_DATABASE_URL + TURSO_AUTH_TOKEN na Vercel."
         )
     print("Usando Banco Local em Desenvolvimento")
     return _connect_sqlite()
 
 
 def get_connection():
-    """Roteia para SQL Server (local) ou SQLite/Turso via db_adapter."""
+    """Roteia para PostgreSQL (Supabase), SQL Server (local) ou SQLite/Turso."""
     try:
-        from db_adapter import get_backend, open_sqlserver_connection
+        from db_adapter import get_backend, open_postgres_connection, open_sqlserver_connection
 
-        if get_backend() == "sqlserver":
+        backend = get_backend()
+        if backend == "postgres":
+            return open_postgres_connection()
+        if backend == "sqlserver":
             return open_sqlserver_connection()
     except ImportError:
         pass
@@ -625,7 +642,24 @@ def _valor_linha(row, indice=0, nome=None):
 
 
 def _coluna_existe(cursor, tabela, coluna):
-    """Detecta coluna via PRAGMA ou probe SELECT (compatível Turso HTTP)."""
+    """Detecta coluna via information_schema (Postgres), PRAGMA ou probe SELECT."""
+    try:
+        from db_adapter import get_backend
+
+        if get_backend() == "postgres":
+            cursor.execute(
+                """
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND LOWER(table_name) = LOWER(?)
+                  AND LOWER(column_name) = LOWER(?)
+                """,
+                (tabela, coluna),
+            )
+            return cursor.fetchone() is not None
+    except Exception:
+        pass
+
     try:
         cursor.execute(f"PRAGMA table_info({tabela})")
         rows = cursor.fetchall()
@@ -645,10 +679,7 @@ def _coluna_existe(cursor, tabela, coluna):
 
 
 def obter_id_inserido(cursor, sql_fallback=None, params_fallback=None):
-    """
-    Obtém ID após INSERT — Turso HTTP pode não expor lastrowid de forma confiável.
-    Ordem: cursor.lastrowid → last_insert_rowid() → consulta fallback.
-    """
+    """Obtém ID após INSERT (PostgreSQL, Turso ou SQLite)."""
     if cursor.lastrowid not in (None, 0):
         try:
             return int(cursor.lastrowid)
@@ -713,7 +744,6 @@ SERVICOS_PADRAO = (
     "Outro",
 )
 
-# Sugestões para venda na agenda (nome, preço sugerido R$)
 PRODUTOS_PADRAO = (
     ("Pomada", 35.0),
     ("Shampoo", 28.0),
@@ -856,7 +886,6 @@ def backfill_barbearia_id(cursor):
 
     padrao = _barbearia_id_padrao(cursor)
     try:
-        # Profissionais: inferir pelo tenant dos agendamentos já existentes
         cursor.execute(
             """
             UPDATE usuarios
@@ -871,7 +900,6 @@ def backfill_barbearia_id(cursor):
             """
         )
 
-        # Admins sem vínculo: barbearia com mesmo e-mail
         if _coluna_existe(cursor, "barbearias", "email"):
             cursor.execute(
                 """
@@ -886,7 +914,6 @@ def backfill_barbearia_id(cursor):
                 """
             )
 
-        # Por barbearia: profissionais órfãos herdam o admin do mesmo negócio
         cursor.execute(
             """
             SELECT DISTINCT barbearia_id FROM usuarios
@@ -911,7 +938,6 @@ def backfill_barbearia_id(cursor):
                 (bid, bid),
             )
 
-        # Único tenant: profissionais restantes recebem a barbearia do admin
         cursor.execute(
             """
             SELECT COUNT(DISTINCT barbearia_id) FROM usuarios
@@ -939,7 +965,6 @@ def backfill_barbearia_id(cursor):
                 (admin_bid,),
             )
 
-        # Demais usuários (admin antigo sem match): primeira barbearia
         cursor.execute(
             "UPDATE usuarios SET barbearia_id = ? WHERE barbearia_id IS NULL",
             (padrao,),
@@ -978,10 +1003,7 @@ def backfill_barbearia_id(cursor):
 
 
 def vincular_usuarios_orfaos_por_email_nome(cursor):
-    """
-    Preenche usuarios.barbearia_id NULL usando e-mail, agendamentos, nome e tenant único.
-    Retorna quantidade de usuários que ainda estão órfãos.
-    """
+    """Preenche usuarios.barbearia_id NULL usando e-mail, agendamentos, nome e tenant único."""
     if not _coluna_existe(cursor, "usuarios", "barbearia_id"):
         return -1
 
@@ -1069,10 +1091,7 @@ def vincular_usuarios_orfaos_por_email_nome(cursor):
 
 
 def vincular_usuario_barbearia(cursor, user_id):
-    """
-    Tenta preencher barbearia_id de um usuário (ex.: profissional órfão).
-    Retorna barbearia_id ou None.
-    """
+    """Tenta preencher barbearia_id de um usuário."""
     if not _coluna_existe(cursor, "usuarios", "barbearia_id"):
         return None
 
@@ -1135,7 +1154,7 @@ def vincular_usuario_barbearia(cursor, user_id):
 
 
 def criar_tabelas_core(cursor):
-    """CREATE TABLE IF NOT EXISTS — compatível com Turso (um statement por vez)."""
+    """CREATE TABLE IF NOT EXISTS — compatível com PostgreSQL (Supabase), Turso e SQLite."""
     ddls = (
         """
         CREATE TABLE IF NOT EXISTS barbearias (
@@ -1210,6 +1229,9 @@ def criar_tabelas_core(cursor):
             Hora TEXT NOT NULL,
             Servico TEXT,
             valor REAL,
+            valor_servico REAL,
+            valor_produto REAL,
+            produto_nome TEXT,
             Whatsapp TEXT,
             barbeiro_id INTEGER,
             status TEXT NOT NULL DEFAULT 'Agendado'
@@ -1261,6 +1283,7 @@ def criar_tabelas_core(cursor):
             plano_status TEXT NOT NULL DEFAULT 'trialing',
             data_fim_trial TEXT,
             data_fim_plano TEXT,
+            email_trial_lembrete_em TEXT,
             criado_em TEXT DEFAULT CURRENT_TIMESTAMP,
             atualizado_em TEXT DEFAULT CURRENT_TIMESTAMP
         )
@@ -1274,10 +1297,7 @@ def criar_tabelas_core(cursor):
 
 
 def garantir_comissoes_defaults(cursor, barbearia_id=None):
-    """
-    Garante chaves de comissão em tb_configuracoes (60% serviço, 10% produto).
-    Se a tabela estiver vazia ou faltar chave para o tenant, insere padrões.
-    """
+    """Garante chaves de comissão em tb_configuracoes (60% serviço, 10% produto)."""
     criar_tabelas_core(cursor)
     defaults_globais = (
         ("fin_pct_servico_padrao", "60"),
@@ -1328,7 +1348,7 @@ def garantir_comissoes_defaults(cursor, barbearia_id=None):
 
 
 def garantir_banco_pronto(conn=None):
-    """Schema completo + migrações + defaults de comissão (Turso ou SQLite)."""
+    """Schema completo + migrações + defaults de comissão."""
     fecha = conn is None
     if fecha:
         conn = get_connection()
@@ -1345,7 +1365,7 @@ def garantir_banco_pronto(conn=None):
 
 
 def _init_schema_sqlserver(conn=None):
-    """DDL e ALTER mínimos para SQL Server (financeiro, Clientes, tb_configuracoes)."""
+    """DDL e ALTER mínimos para SQL Server."""
     fecha = conn is None
     if fecha:
         conn = get_connection()
@@ -1412,7 +1432,7 @@ def _init_schema_sqlserver(conn=None):
 
 
 def initialize_database_schema(conn=None):
-    """Detecta backend e aplica CREATE/ALTER adequados (Turso/SQLite ou T-SQL)."""
+    """Detecta backend e aplica CREATE/ALTER adequados (PostgreSQL, Turso/SQLite ou T-SQL)."""
     try:
         from db_adapter import get_backend
 
@@ -1425,10 +1445,7 @@ def initialize_database_schema(conn=None):
 
 
 def ensure_database_schema_sqlite(conn=None):
-    """
-    Garante schema mínimo (SQLite / Turso).
-    Verifica tabelas críticas e aplica migrações automáticas (ex.: financeiro.tags).
-    """
+    """Garante schema mínimo (PostgreSQL / SQLite / Turso)."""
     fecha = conn is None
     if fecha:
         conn = get_connection()
@@ -1437,12 +1454,28 @@ def ensure_database_schema_sqlite(conn=None):
         criar_tabelas_core(cursor)
         ensure_schema_migrations(cursor)
 
+        try:
+            from db_adapter import get_backend
+
+            is_pg = get_backend() == "postgres"
+        except Exception:
+            is_pg = False
+
         tabelas_criticas = ("financeiro", "Clientes", "tb_configuracoes")
         for tabela in tabelas_criticas:
-            cursor.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name = ?",
-                (tabela,),
-            )
+            if is_pg:
+                cursor.execute(
+                    """
+                    SELECT 1 FROM information_schema.tables
+                    WHERE table_schema = 'public' AND LOWER(table_name) = LOWER(?)
+                    """,
+                    (tabela,),
+                )
+            else:
+                cursor.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name = ?",
+                    (tabela,),
+                )
             if not cursor.fetchone():
                 raise sqlite3.OperationalError(
                     f"Tabela obrigatória ausente após migração automática: {tabela}"
@@ -1471,7 +1504,7 @@ def ensure_database_schema(conn=None):
 
 
 def ensure_schema_migrations_conn(conn):
-    """Executa migrações e confirma no banco (obrigatório no Turso após ALTER)."""
+    """Executa migrações e confirma no banco."""
     cursor = conn.cursor()
     criar_tabelas_core(cursor)
     ensure_schema_migrations(cursor)
@@ -1480,10 +1513,7 @@ def ensure_schema_migrations_conn(conn):
 
 
 def ensure_schema_migrations(cursor):
-    """Adiciona colunas e tabelas novas em bancos já existentes (SQLite / Turso)."""
-    # Clientes = tabela de agendamentos (não existe tabela "agenda" separada).
-    # financeiro.categoria distingue Serviço | Produto | Despesa; colunas servico/produto
-    # guardam o nome digitado quando existirem no banco legado.
+    """Adiciona colunas e tabelas novas em bancos já existentes."""
     alteracoes = [
         ("usuarios", "data_cadastro", "TEXT"),
         ("usuarios", "status_trial", "TEXT"),
@@ -1518,7 +1548,7 @@ def ensure_schema_migrations(cursor):
                     f"ALTER TABLE {tabela} ADD COLUMN {coluna} {tipo_sql}"
                 )
                 if usar_banco_remoto():
-                    conn_mig = getattr(cursor, "connection", None)
+                    conn_mig = getattr(cursor, "connection", None) or getattr(cursor, "_conn", None)
                     if conn_mig is not None:
                         safe_commit(conn_mig)
         except Exception as exc:
@@ -1539,8 +1569,7 @@ def ensure_schema_migrations(cursor):
             barbearia_id INTEGER NOT NULL,
             nome TEXT NOT NULL,
             ativo INTEGER DEFAULT 1,
-            ordem INTEGER DEFAULT 0,
-            FOREIGN KEY (barbearia_id) REFERENCES barbearias(id)
+            ordem INTEGER DEFAULT 0
         )
         """,
         """
@@ -1549,8 +1578,7 @@ def ensure_schema_migrations(cursor):
             barbearia_id INTEGER NOT NULL,
             hora TEXT NOT NULL,
             ativo INTEGER DEFAULT 1,
-            ordem INTEGER DEFAULT 0,
-            FOREIGN KEY (barbearia_id) REFERENCES barbearias(id)
+            ordem INTEGER DEFAULT 0
         )
         """,
         """
@@ -1560,8 +1588,7 @@ def ensure_schema_migrations(cursor):
             nome TEXT NOT NULL,
             ativo INTEGER DEFAULT 1,
             ordem INTEGER DEFAULT 0,
-            preco REAL,
-            FOREIGN KEY (barbearia_id) REFERENCES barbearias(id)
+            preco REAL
         )
         """,
     ):
@@ -1597,135 +1624,21 @@ def init_database():
     try:
         conn = get_connection()
         cursor = conn.cursor()
-        cursor.executescript(
-            """
-        CREATE TABLE IF NOT EXISTS barbearias (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            nome TEXT NOT NULL,
-            slug TEXT UNIQUE,
-            email TEXT,
-            senha TEXT,
-            plano_ativo INTEGER DEFAULT 1,
-            titulo_catalogo1 TEXT,
-            titulo_catalogo2 TEXT,
-            titulo_catalogo3 TEXT,
-            titulo_catalogo4 TEXT,
-            logotipo_url TEXT,
-            texto_marcar_direito TEXT,
-            foto_fundo_direito_url TEXT,
-            capa_catalogo1 TEXT,
-            capa_catalogo2 TEXT,
-            capa_catalogo3 TEXT,
-            capa_catalogo4 TEXT,
-            link_instagram TEXT,
-            link_facebook TEXT,
-            link_whatsapp TEXT,
-            data_cadastro TEXT DEFAULT CURRENT_TIMESTAMP,
-            ramo_atividade TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS usuarios (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            barbearia_id INTEGER,
-            nome TEXT NOT NULL,
-            email TEXT UNIQUE,
-            telefone TEXT,
-            senha TEXT NOT NULL,
-            role TEXT NOT NULL DEFAULT 'profissional',
-            especialidade TEXT,
-            foto_perfil TEXT,
-            data_cadastro TEXT DEFAULT CURRENT_TIMESTAMP,
-            status_trial TEXT DEFAULT 'trialing',
-            FOREIGN KEY (barbearia_id) REFERENCES barbearias(id)
-        );
-
-        CREATE TABLE IF NOT EXISTS servicos (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            barbearia_id INTEGER NOT NULL,
-            nome TEXT NOT NULL,
-            ativo INTEGER DEFAULT 1,
-            ordem INTEGER DEFAULT 0,
-            FOREIGN KEY (barbearia_id) REFERENCES barbearias(id)
-        );
-
-        CREATE TABLE IF NOT EXISTS horarios (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            barbearia_id INTEGER NOT NULL,
-            hora TEXT NOT NULL,
-            ativo INTEGER DEFAULT 1,
-            ordem INTEGER DEFAULT 0,
-            FOREIGN KEY (barbearia_id) REFERENCES barbearias(id)
-        );
-
-        CREATE TABLE IF NOT EXISTS Clientes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            barbearia_id INTEGER,
-            Nome TEXT NOT NULL,
-            Dia TEXT NOT NULL,
-            Hora TEXT NOT NULL,
-            Servico TEXT,
-            valor REAL,
-            Whatsapp TEXT,
-            barbeiro_id INTEGER,
-            status TEXT NOT NULL DEFAULT 'Agendado',
-            FOREIGN KEY (barbearia_id) REFERENCES barbearias(id),
-            FOREIGN KEY (barbeiro_id) REFERENCES usuarios(id)
-        );
-
-        CREATE TABLE IF NOT EXISTS tb_galeria (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            barbearia_id INTEGER NOT NULL,
-            categoria TEXT NOT NULL,
-            caminho_foto TEXT NOT NULL,
-            FOREIGN KEY (barbearia_id) REFERENCES barbearias(id)
-        );
-
-        CREATE TABLE IF NOT EXISTS tb_configuracoes (
-            chave TEXT PRIMARY KEY,
-            valor TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS financeiro (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            barbearia_id INTEGER,
-            descricao TEXT,
-            valor REAL NOT NULL,
-            tipo_transacao TEXT NOT NULL,
-            categoria TEXT,
-            servico TEXT,
-            produto TEXT,
-            tags TEXT,
-            barbeiro TEXT,
-            profissional_id INTEGER,
-            agendamento_id INTEGER,
-            data TEXT DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (barbearia_id) REFERENCES barbearias(id),
-            FOREIGN KEY (profissional_id) REFERENCES usuarios(id)
-        );
-
-        CREATE TABLE IF NOT EXISTS assinaturas (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            barbearia_id INTEGER NOT NULL UNIQUE,
-            stripe_customer_id TEXT,
-            stripe_subscription_id TEXT,
-            plano_status TEXT NOT NULL DEFAULT 'trialing',
-            data_fim_trial TEXT,
-            data_fim_plano TEXT,
-            criado_em TEXT DEFAULT CURRENT_TIMESTAMP,
-            atualizado_em TEXT DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (barbearia_id) REFERENCES barbearias(id)
-        );
-
-        CREATE INDEX IF NOT EXISTS IX_Clientes_barbeiro_id ON Clientes(barbeiro_id);
-        CREATE INDEX IF NOT EXISTS IX_Clientes_Dia_Hora_barbeiro ON Clientes(Dia, Hora, barbeiro_id);
-        CREATE INDEX IF NOT EXISTS IX_assinaturas_stripe_customer ON assinaturas(stripe_customer_id);
-        CREATE INDEX IF NOT EXISTS IX_assinaturas_stripe_subscription ON assinaturas(stripe_subscription_id);
-        """
-        )
 
         criar_tabelas_core(cursor)
         ensure_schema_migrations(cursor)
         garantir_comissoes_defaults(cursor)
+
+        for idx_ddl in (
+            "CREATE INDEX IF NOT EXISTS IX_Clientes_barbeiro_id ON Clientes(barbeiro_id)",
+            "CREATE INDEX IF NOT EXISTS IX_Clientes_Dia_Hora_barbeiro ON Clientes(Dia, Hora, barbeiro_id)",
+            "CREATE INDEX IF NOT EXISTS IX_assinaturas_stripe_customer ON assinaturas(stripe_customer_id)",
+            "CREATE INDEX IF NOT EXISTS IX_assinaturas_stripe_subscription ON assinaturas(stripe_subscription_id)",
+        ):
+            try:
+                cursor.execute(idx_ddl)
+            except Exception as idx_exc:
+                print(f"init_database índice: {idx_exc}")
 
         cursor.execute("SELECT COUNT(*) FROM barbearias")
         count_row = cursor.fetchone()
@@ -1753,7 +1666,11 @@ def init_database():
                     "AgendaSimples",
                 ),
             )
-            barbearia_id = cursor.lastrowid
+            barbearia_id = obter_id_inserido(
+                cursor,
+                "SELECT id FROM barbearias WHERE slug = ? LIMIT 1",
+                ("agendasimples",),
+            )
             cursor.execute(
                 """
             INSERT INTO usuarios (nome, email, senha, role, barbearia_id, status_trial)
@@ -1794,5 +1711,5 @@ def init_database():
 
 
 def sql_now():
-    """Expressão SQL para data/hora atual (SQLite / Turso)."""
+    """Expressão SQL para data/hora atual."""
     return "CURRENT_TIMESTAMP"
