@@ -4,8 +4,9 @@ Flask-Babel==4.0.0
 werkzeug==3.1.4
 itsdangerous==2.2.0
 
-# Ambiente e conexão de banco (Turso via HTTP)
+# Ambiente e conexão de banco (Supabase PostgreSQL / Turso)
 python-dotenv==1.2.2
+psycopg2-binary==2.9.10
 libsql-client==0.3.1
 requests==2.32.5
 
